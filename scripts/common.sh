@@ -86,6 +86,46 @@ ensure_azure_login() {
   fi
 }
 
+# Standard security type (required for KVM nested virtualization / CRC) requires
+# registering the Microsoft.Compute/UseStandardSecurityType subscription feature once.
+ensure_standard_security_feature() {
+  local state
+  state="$(az feature show \
+    --namespace "Microsoft.Compute" \
+    --name "UseStandardSecurityType" \
+    --query "properties.state" \
+    --output tsv \
+    --only-show-errors 2>/dev/null | tr -d '[:space:]' || true)"
+
+  if [ "${state}" = "Registered" ]; then
+    return 0
+  fi
+
+  echo "Registering subscription feature 'Microsoft.Compute/UseStandardSecurityType' (required for nested virtualization)..."
+  az feature register --namespace "Microsoft.Compute" --name "UseStandardSecurityType" --only-show-errors >/dev/null
+
+  local attempts=0
+  while [ "${state}" != "Registered" ] && [ "${attempts}" -lt 36 ]; do
+    sleep 10
+    attempts=$((attempts + 1))
+    state="$(az feature show \
+      --namespace "Microsoft.Compute" \
+      --name "UseStandardSecurityType" \
+      --query "properties.state" \
+      --output tsv \
+      --only-show-errors 2>/dev/null | tr -d '[:space:]' || true)"
+    echo "  Feature state: ${state:-Pending} (${attempts}/36)"
+  done
+
+  if [ "${state}" != "Registered" ]; then
+    echo "ERROR: Feature 'Microsoft.Compute/UseStandardSecurityType' is still '${state}'. Wait a few minutes and re-run deploy." >&2
+    exit 1
+  fi
+
+  echo "Refreshing Microsoft.Compute resource provider registration..."
+  az provider register --namespace "Microsoft.Compute" --only-show-errors >/dev/null
+}
+
 get_my_public_ip_cidr() {
   local ip=""
   for url in "https://api.ipify.org" "https://ifconfig.me/ip"; do

@@ -4,4 +4,3 @@
 *.yml text eol=lf
 *.bicep text eol=lf
 *.bicepparam text eol=lf
-*.ps1 text eol=crlf

@@ -24,6 +24,7 @@ done
 
 load_project_config
 ensure_azure_login
+ensure_standard_security_feature
 require_cmd ssh
 require_cmd scp
 
