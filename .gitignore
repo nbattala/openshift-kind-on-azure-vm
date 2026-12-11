@@ -1,0 +1,23 @@
+# Local user configuration (contains subscription IDs, paths, IPs)
+config.env
+infra/main.bicepparam
+infra/parameters.json
+
+# Secrets & credentials
+pull-secret*
+*pull-secret*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Downloaded kubeconfigs
+*.kubeconfig
+kubeconfig*
+.kube/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+*.log

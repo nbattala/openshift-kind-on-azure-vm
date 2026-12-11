@@ -1,0 +1,127 @@
+#cloud-config
+# ==============================================================================
+# Cloud-init bootstrap for Podman, kind, and Red Hat OpenShift Local (CRC)
+# Target OS: Ubuntu 24.04 LTS on Azure Standard_D8s_v7 (nested virtualization)
+# ==============================================================================
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - git
+  - xz-utils
+  - tar
+  - unzip
+  - socat
+  - conntrack
+  # Podman & rootless container dependencies
+  - podman
+  - uidmap
+  - slirp4netns
+  - fuse-overlayfs
+  - passt
+  # KVM / libvirt & CRC dependencies
+  - qemu-kvm
+  - libvirt-daemon-system
+  - libvirt-clients
+  - virtiofsd
+  - network-manager
+  - dnsmasq-base
+
+write_files:
+  # Enable cgroup v2 controller delegation for rootless Podman + kind
+  - path: /etc/systemd/system/user@.service.d/delegate.conf
+    permissions: '0644'
+    content: |
+      [Service]
+      Delegate=cpu cpuset io memory pids
+
+  # Kernel tuning for kind (inotify) and unprivileged ports (80/443 for CRC user-mode networking)
+  - path: /etc/sysctl.d/99-kind-crc-podman.conf
+    permissions: '0644'
+    content: |
+      fs.inotify.max_user_watches = 524288
+      fs.inotify.max_user_instances = 512
+      net.ipv4.ip_unprivileged_port_start = 80
+      user.max_user_namespaces = 28633
+
+  # Environment defaults for interactive & login shells
+  - path: /etc/profile.d/dev-clusters.sh
+    permissions: '0644'
+    content: |
+      export KIND_EXPERIMENTAL_PROVIDER=podman
+      export PATH="/usr/local/bin:$HOME/.crc/bin/oc:$PATH"
+
+  # Marker script that installs latest kind, kubectl, helm, and crc binaries
+  - path: /usr/local/sbin/install-cluster-tools.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      ADMIN_USER="__ADMIN_USERNAME__"
+      LOG_FILE="/var/log/cluster-tools-install.log"
+      exec > >(tee -a "${LOG_FILE}") 2>&1
+
+      echo "=== [1/6] Applying sysctl and systemd cgroup v2 delegation ==="
+      sysctl --system
+      systemctl daemon-reload
+      systemctl enable --now libvirtd
+
+      echo "=== [2/6] Configuring user groups and lingering for ${ADMIN_USER} ==="
+      usermod -aG kvm,libvirt "${ADMIN_USER}"
+      loginctl enable-linger "${ADMIN_USER}"
+
+      echo "=== [3/6] Installing kubectl ==="
+      KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+      curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+      chmod 0755 /usr/local/bin/kubectl
+      kubectl version --client
+
+      echo "=== [4/6] Installing kind ==="
+      curl -fsSLo /usr/local/bin/kind https://kind.sigs.k8s.io/dl/latest/kind-linux-amd64
+      chmod 0755 /usr/local/bin/kind
+      kind version
+
+      echo "=== [5/6] Installing Helm ==="
+      curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      helm version
+
+      echo "=== [6/6] Installing Red Hat OpenShift Local (CRC) ==="
+      TMP_DIR="$(mktemp -d)"
+      trap 'rm -rf "${TMP_DIR}"' EXIT
+      curl -fsSLo "${TMP_DIR}/crc-linux-amd64.tar.xz" \
+        https://mirror.openshift.com/pub/openshift-v4/clients/crc/latest/crc-linux-amd64.tar.xz
+      tar -xf "${TMP_DIR}/crc-linux-amd64.tar.xz" -C "${TMP_DIR}"
+      CRC_BIN="$(find "${TMP_DIR}" -maxdepth 2 -type f -name crc | head -n 1)"
+      install -m 0755 "${CRC_BIN}" /usr/local/bin/crc
+      crc version
+
+      # Ensure user workspace directory exists
+      mkdir -p "/home/${ADMIN_USER}/vm-scripts" "/home/${ADMIN_USER}/.kube"
+      chown -R "${ADMIN_USER}:${ADMIN_USER}" "/home/${ADMIN_USER}/vm-scripts" "/home/${ADMIN_USER}/.kube"
+
+      # Add podman & oc-env convenience to user bashrc
+      BASHRC="/home/${ADMIN_USER}/.bashrc"
+      if ! grep -q "KIND_EXPERIMENTAL_PROVIDER" "${BASHRC}" 2>/dev/null; then
+        printf '\n# Podman + kind + CRC environment\nexport KIND_EXPERIMENTAL_PROVIDER=podman\nif [ -d "$HOME/.crc/bin/oc" ]; then\n  export PATH="$HOME/.crc/bin/oc:$PATH"\nfi\n' >> "${BASHRC}"
+        chown "${ADMIN_USER}:${ADMIN_USER}" "${BASHRC}"
+      fi
+
+      touch /var/lib/cloud/cluster-tools-ready
+      echo "=== Cluster tool installation complete ==="
+
+runcmd:
+  - [bash, /usr/local/sbin/install-cluster-tools.sh]
+
+# Reboot once after initial provisioning so systemd user cgroup delegation
+# and kvm/libvirt group memberships are active on first SSH login.
+power_state:
+  delay: now
+  mode: reboot
+  message: "Rebooting to activate cgroup v2 delegation and KVM/libvirt groups"
+  condition: true

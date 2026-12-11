@@ -1,0 +1,7 @@
+# Ensure shell scripts and Linux YAML files always use LF line endings even on Windows
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.bicep text eol=lf
+*.bicepparam text eol=lf
+*.ps1 text eol=crlf

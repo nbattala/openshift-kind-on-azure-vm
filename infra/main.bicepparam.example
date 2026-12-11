@@ -1,0 +1,14 @@
+using './main.bicep'
+
+// Copy to infra/main.bicepparam (gitignored) if deploying directly with `az deployment group create`.
+// Alternatively, use scripts/deploy.ps1 or scripts/deploy.sh which pass parameters from config.env.
+
+param vmName = 'vm-openshift-kind'
+param vmSize = 'Standard_D8s_v7'
+param osDiskSizeGB = 256
+param adminUsername = 'azureuser'
+param adminPublicKey = 'ssh-ed25519 AAAA...REPLACE_WITH_YOUR_PUBLIC_KEY...'
+param allowedSshSourceAddress = '203.0.113.10/32'
+param availabilityZone = ''
+param enableAutoShutdown = true
+param autoShutdownTimeUtc = '2000'
