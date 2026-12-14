@@ -46,13 +46,21 @@ build_ssh_opts
 TARGET="${ADMIN_USERNAME}@${VM_IP}"
 
 if [ "${START_KIND}" = "true" ]; then
-  echo "Ensuring kind cluster '${KIND_CLUSTER_NAME}' containers are started..."
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "~/vm-scripts/init-kind.sh '${KIND_CLUSTER_NAME}' '${KIND_API_PORT}'"
+  echo "Syncing VM helper scripts and starting kind cluster '${KIND_CLUSTER_NAME}'..."
+  sync_vm_scripts "${TARGET}"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "~/vm-scripts/init-kind.sh --name '${KIND_CLUSTER_NAME}' --port '${KIND_API_PORT}' --rwx-sc '${RWX_STORAGE_CLASS}'"
 fi
 
 if [ "${START_CRC}" = "true" ]; then
   echo "Starting CRC (OpenShift Local) cluster..."
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "crc start"
+  # Clean up stale docker.sock left behind if the VM shut down abruptly (e.g. Azure auto-shutdown)
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "
+    if ! crc status 2>/dev/null | grep -qi 'CRC VM:.*Running'; then
+      rm -f ~/.crc/machines/crc/docker.sock
+      systemctl --user restart crc-daemon.service 2>/dev/null || true
+    fi
+    crc start
+  "
 fi
 
 echo ""

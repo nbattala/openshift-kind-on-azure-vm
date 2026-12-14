@@ -5,16 +5,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/common.sh"
 
-SOCKS_PORT=0
+SOCKS_PORT_OVERRIDE=""
+HTTP_PORT_OVERRIDE=""
+HTTPS_PORT_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --socks-port)
-      SOCKS_PORT="$2"
+      SOCKS_PORT_OVERRIDE="$2"
+      shift 2
+      ;;
+    --http-port)
+      HTTP_PORT_OVERRIDE="$2"
+      shift 2
+      ;;
+    --https-port)
+      HTTPS_PORT_OVERRIDE="$2"
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--socks-port 1080]"
+      echo "Usage: $0 [--socks-port 1080|0] [--http-port 18080|0] [--https-port 18443|0]"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -24,6 +34,10 @@ done
 load_project_config
 ensure_azure_login
 require_cmd ssh
+
+EFFECTIVE_SOCKS_PORT="${SOCKS_PORT_OVERRIDE:-${SOCKS_PROXY_PORT}}"
+EFFECTIVE_HTTP_PORT="${HTTP_PORT_OVERRIDE:-${CRC_HTTP_LOCAL_PORT}}"
+EFFECTIVE_HTTPS_PORT="${HTTPS_PORT_OVERRIDE:-${CRC_HTTPS_LOCAL_PORT}}"
 
 STATE="$(get_vm_power_state)"
 if [[ "${STATE,,}" != *"running"* ]]; then
@@ -40,21 +54,31 @@ FORWARD_ARGS=(
   -o ExitOnForwardFailure=yes
   -L "127.0.0.1:${KIND_API_PORT}:127.0.0.1:${KIND_API_PORT}"
   -L "127.0.0.1:${CRC_API_PORT}:127.0.0.1:6443"
-  -L "127.0.0.1:${CRC_HTTPS_LOCAL_PORT}:127.0.0.1:443"
-  -L "127.0.0.1:${CRC_HTTP_LOCAL_PORT}:127.0.0.1:80"
 )
 
-if [ "${SOCKS_PORT}" -gt 0 ]; then
-  FORWARD_ARGS+=(-D "127.0.0.1:${SOCKS_PORT}")
+if [ -n "${EFFECTIVE_HTTPS_PORT}" ] && [ "${EFFECTIVE_HTTPS_PORT}" != "0" ]; then
+  FORWARD_ARGS+=(-L "127.0.0.1:${EFFECTIVE_HTTPS_PORT}:127.0.0.1:443")
+fi
+
+if [ -n "${EFFECTIVE_HTTP_PORT}" ] && [ "${EFFECTIVE_HTTP_PORT}" != "0" ]; then
+  FORWARD_ARGS+=(-L "127.0.0.1:${EFFECTIVE_HTTP_PORT}:127.0.0.1:80")
+fi
+
+if [ -n "${EFFECTIVE_SOCKS_PORT}" ] && [ "${EFFECTIVE_SOCKS_PORT}" != "0" ]; then
+  FORWARD_ARGS+=(-D "127.0.0.1:${EFFECTIVE_SOCKS_PORT}")
 fi
 
 echo "=== Opening SSH Tunnel to ${REMOTE} ==="
 echo "  kind Kubernetes API       : https://127.0.0.1:${KIND_API_PORT}  -> VM 127.0.0.1:${KIND_API_PORT}"
 echo "  CRC OpenShift API         : https://127.0.0.1:${CRC_API_PORT}  -> VM 127.0.0.1:6443"
-echo "  CRC OpenShift HTTPS/Apps  : https://127.0.0.1:${CRC_HTTPS_LOCAL_PORT}  -> VM 127.0.0.1:443"
-echo "  CRC OpenShift HTTP/Apps   : http://127.0.0.1:${CRC_HTTP_LOCAL_PORT}   -> VM 127.0.0.1:80"
-if [ "${SOCKS_PORT}" -gt 0 ]; then
-  echo "  SOCKS5 Proxy (Web Console): socks5h://127.0.0.1:${SOCKS_PORT}"
+if [ -n "${EFFECTIVE_HTTPS_PORT}" ] && [ "${EFFECTIVE_HTTPS_PORT}" != "0" ]; then
+  echo "  CRC OpenShift HTTPS/Apps  : https://127.0.0.1:${EFFECTIVE_HTTPS_PORT} -> VM 127.0.0.1:443"
+fi
+if [ -n "${EFFECTIVE_HTTP_PORT}" ] && [ "${EFFECTIVE_HTTP_PORT}" != "0" ]; then
+  echo "  CRC OpenShift HTTP/Apps   : http://127.0.0.1:${EFFECTIVE_HTTP_PORT}  -> VM 127.0.0.1:80"
+fi
+if [ -n "${EFFECTIVE_SOCKS_PORT}" ] && [ "${EFFECTIVE_SOCKS_PORT}" != "0" ]; then
+  echo "  SOCKS5 Proxy (Web Console): socks5h://127.0.0.1:${EFFECTIVE_SOCKS_PORT}"
 fi
 echo ""
 echo "Keep this terminal open while using kubectl/oc. Press Ctrl+C to close the tunnel."

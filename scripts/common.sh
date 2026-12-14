@@ -49,11 +49,17 @@ load_project_config() {
   CRC_CPUS="4"
   CRC_MEMORY_MIB="12288"
   CRC_DISK_SIZE_GB="50"
+  CRC_VERSION=""
   KIND_CLUSTER_NAME="kind-dev"
   KIND_API_PORT="6444"
+  KIND_VERSION=""
+  KIND_NODE_IMAGE=""
+  RWX_STORAGE_CLASS="rwx-storage"
+  RWX_STORAGE_SIZE="20Gi"
   CRC_API_PORT="6443"
-  CRC_HTTPS_LOCAL_PORT="8443"
-  CRC_HTTP_LOCAL_PORT="8080"
+  CRC_HTTPS_LOCAL_PORT="18443"
+  CRC_HTTP_LOCAL_PORT="18080"
+  SOCKS_PROXY_PORT="1080"
   KUBECONFIG_DIR="~/.kube"
   KIND_KUBECONFIG_NAME="azure-kind.kubeconfig"
   CRC_KUBECONFIG_NAME="azure-crc.kubeconfig"
@@ -190,6 +196,19 @@ build_ssh_opts() {
   fi
 }
 
+sync_vm_scripts() {
+  local remote="$1"
+  require_cmd scp
+  ssh "${SSH_OPTS[@]}" "${remote}" 'mkdir -p ~/vm-scripts ~/.kube ~/.crc'
+  scp -q "${SSH_OPTS[@]}" \
+    "${REPO_ROOT}/vm-scripts/kind-config.yaml" \
+    "${REPO_ROOT}/vm-scripts/init-kind.sh" \
+    "${REPO_ROOT}/vm-scripts/init-crc.sh" \
+    "${REPO_ROOT}/vm-scripts/vm-status.sh" \
+    "${remote}:~/vm-scripts/"
+  ssh "${SSH_OPTS[@]}" "${remote}" "sed -i 's/\r\$//' ~/vm-scripts/* && chmod +x ~/vm-scripts/*.sh"
+}
+
 wait_for_ssh() {
   local host_ip="$1"
   local timeout="${2:-300}"
@@ -219,17 +238,40 @@ wait_for_cloud_init() {
 
   echo "Waiting for cloud-init bootstrap (Podman, kind, kubectl, Helm, CRC + reboot) ..."
   while [ "$(date +%s)" -lt "${end_time}" ]; do
-    local ready
-    ready="$(ssh "${SSH_OPTS[@]}" -o BatchMode=yes "${target}" 'test -f /var/lib/cloud/cluster-tools-ready && echo READY || echo PENDING' 2>/dev/null || echo "WAIT")"
-    if [ "${ready}" = "READY" ]; then
-      local sys_state
-      sys_state="$(ssh "${SSH_OPTS[@]}" -o BatchMode=yes "${target}" 'systemctl is-system-running 2>/dev/null || true' 2>/dev/null || echo "")"
-      if [ "${sys_state}" = "running" ] || [ "${sys_state}" = "degraded" ]; then
+    local probe
+    probe="$(ssh "${SSH_OPTS[@]}" -o BatchMode=yes "${target}" '
+      if [ -f /var/lib/cloud/cluster-tools-ready ]; then
+        st="$(systemctl is-system-running 2>/dev/null || true)"
+        echo "READY|${st}"
+      else
+        ci="$(cloud-init status 2>/dev/null | head -n 1 || true)"
+        last="$(tail -n 1 /var/log/cluster-tools-install.log 2>/dev/null || true)"
+        echo "PENDING|${ci}|${last}"
+      fi
+    ' 2>/dev/null | tr -d '\r' || echo "UNREACHABLE")"
+
+    case "${probe}" in
+      READY\|running|READY\|degraded)
         echo "VM bootstrap is complete and system is ready."
         return 0
-      fi
-    fi
-    echo "  Still bootstrapping (or rebooting)... checking again in 15s"
+        ;;
+      READY\|*)
+        echo "  Tools installed; waiting for post-install reboot to finish (${probe#READY|})..."
+        ;;
+      PENDING\|*error*|PENDING\|*done*)
+        echo "ERROR: cloud-init finished (${probe#PENDING|}) without creating /var/lib/cloud/cluster-tools-ready." >&2
+        echo "Last 30 lines of /var/log/cluster-tools-install.log:" >&2
+        ssh "${SSH_OPTS[@]}" -o BatchMode=yes "${target}" 'tail -n 30 /var/log/cluster-tools-install.log 2>/dev/null || tail -n 30 /var/log/cloud-init-output.log' >&2 || true
+        exit 1
+        ;;
+      PENDING\|*)
+        local detail="${probe#PENDING|}"
+        echo "  Bootstrapping... (${detail})"
+        ;;
+      *)
+        echo "  VM unreachable (likely rebooting)... checking again in 15s"
+        ;;
+    esac
     sleep 15
   done
   echo "ERROR: Timed out waiting for cloud-init. Inspect /var/log/cluster-tools-install.log on ${target}." >&2

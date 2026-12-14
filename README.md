@@ -10,17 +10,18 @@ Provision an Azure **`Standard_D8s_v7`** Linux VM (8 vCPUs, 32 GiB RAM, Intel Xe
 ┌─────────────────────────────────┐             SSH Tunnel (TCP/22 only)             ┌──────────────────────────────────────────────┐
 │     Your Workstation            │ ───────────────────────────────────────────────► │  Azure VM: Standard_D8s_v7 (Ubuntu 24.04)    │
 │                                 │                                                  │  NVMe OS Disk (256 GiB) | Standard Security  │
-│  kubectl / oc                   │  127.0.0.1:6444 ──► VM 127.0.0.1:6444            │  ├── Rootless Podman (cgroups v2 delegated)  │
+│  kubectl / oc                   │  127.0.0.1:6444  ──► VM 127.0.0.1:6444           │  ├── Rootless Podman (cgroups v2 delegated)  │
 │  ~/.kube/azure-kind.kubeconfig  │                                                  │  │    └── kind cluster (API :6444)           │
-│  ~/.kube/azure-crc.kubeconfig   │  127.0.0.1:6443 ──► VM 127.0.0.1:6443            │  └── KVM / libvirt (/dev/kvm nested virt)    │
-│                                 │  127.0.0.1:8443 ──► VM 127.0.0.1:443             │       └── CRC OpenShift (user-mode net)    │
-│  Browser (optional SOCKS5)      │  127.0.0.1:8080 ──► VM 127.0.0.1:80              │            API :6443 | Ingress :80/:443    │
+│  ~/.kube/azure-crc.kubeconfig   │  127.0.0.1:6443  ──► VM 127.0.0.1:6443           │  └── KVM / libvirt (/dev/kvm nested virt)    │
+│                                 │  127.0.0.1:18443 ──► VM 127.0.0.1:443            │       └── CRC OpenShift (user-mode net)    │
+│  Browser (optional SOCKS5)      │  127.0.0.1:18080 ──► VM 127.0.0.1:80             │            API :6443 | Ingress :80/:443    │
 └─────────────────────────────────┘                                                  └──────────────────────────────────────────────┘
 ```
 
 Key design choices built into this repo:
 - **Nested Virtualization Ready (`Standard_D8s_v7`)**: Explicitly configures `diskControllerType: 'NVMe'` (required for Azure v7 series) and `securityProfile.securityType: 'Standard'` (Azure Trusted Launch conflicts with KVM nested virtualization). `./scripts/deploy.sh` automatically checks and registers the one-time `Microsoft.Compute/UseStandardSecurityType` subscription feature.
 - **Zero Port Conflicts Between kind & CRC**: CRC runs in `network-mode user` (exposing API on `127.0.0.1:6443`, Ingress on `80`/`443` without modifying Azure Netplan/NetworkManager), while `kind` runs on rootless Podman with its API pinned to `127.0.0.1:6444` and ingress on `8081`/`8444`. Both clusters can run side-by-side.
+- **Built-in `ReadWriteMany` (RWX) Storage on Both Clusters**: Both `kind` and CRC automatically provision a **`rwx-storage`** `StorageClass` during `./scripts/setup-clusters.sh` — shared host mount + `local-path-provisioner` (`sharedFileSystemPath`) on `kind` (works cleanly under rootless Podman across both nodes), and an in-cluster NFS Ganesha provisioner (NFSv4.1) on CRC.
 - **Secure by Default**: Only TCP/22 (SSH) is allowed inbound in the NSG, restricted strictly to your workstation's public IP (`/32`). Neither cluster API is exposed to the public internet.
 - **Clean Remote `kubectl` / `oc` TLS Verification**: Downloaded CRC kubeconfigs are rewritten to `https://127.0.0.1:6443` with `tls-server-name: api.crc.testing`, so TLS verification succeeds natively without editing your `hosts` file.
 - **Cost Control**: Includes `./scripts/stop-vm.sh` to gracefully stop CRC and **deallocate** the VM (stopping compute charges) plus an optional Azure daily auto-shutdown schedule in Bicep.
@@ -95,7 +96,7 @@ Run both clusters (or target one at a time):
 
 # Or individually:
 ./scripts/setup-clusters.sh --target kind
-./scripts/setup-clusters.sh --target crc --pull-secret ~/Downloads/pull-secret.txt
+./scripts/setup-clusters.sh --target crc --pull-secret ./pull-secret.txt
 ```
 
 > **First CRC run:** `crc setup` downloads the OpenShift bundle (~4–5 GB) directly inside the Azure VM (fast Azure network) and `crc start` boots the OpenShift VM (~5–10 minutes on first boot).
@@ -105,18 +106,15 @@ Run both clusters (or target one at a time):
 Downloads `kind` and `crc` kubeconfigs to `~/.kube/azure-kind.kubeconfig` and `~/.kube/azure-crc.kubeconfig`, rewrites their endpoints for the local SSH tunnel, and (with `--merge`) merges them into `~/.kube/config` as contexts `azure-kind` and `azure-crc-openshift`:
 
 ```bash
-./scripts/get-kubeconfig.sh --target all --merge
+./scripts/get-kubeconfig.sh --target all
 ```
 
 ### 5. Open SSH Tunnel & Connect
 
-In one terminal, open the SSH tunnel:
+In one terminal, open the SSH tunnel (forwards `kind`, CRC API, routes, and the SOCKS5 proxy on port `1080` for the OpenShift Web Console):
 
 ```bash
 ./scripts/tunnel.sh
-
-# Or with SOCKS5 proxy on port 1080 for browsing the OpenShift Web Console:
-./scripts/tunnel.sh --socks-port 1080
 ```
 
 In another terminal, use `kubectl` or `oc` directly from your machine:
@@ -167,12 +165,92 @@ Starts the VM and waits for SSH. If your workstation IP changed (e.g. home/offic
 
 ---
 
+## ReadWriteMany (RWX) Storage
+
+Both `kind` and CRC automatically configure a dynamic **`rwx-storage`** `StorageClass` (customizable via `RWX_STORAGE_CLASS` and `RWX_STORAGE_SIZE` in `config.env`):
+- **On CRC (OpenShift Local):** Deploys the in-cluster `nfs-ganesha-server-and-external-provisioner` Helm chart in namespace `nfs-provisioner` (backed by a `crc-csi-hostpath-provisioner` RWO PVC, using NFSv4.1).
+- **On `kind`:** Mounts a shared VM host directory (`~/kind-shared-storage/<cluster>`) into both the `control-plane` and `worker` nodes at `/var/shared-rwx-storage` and enables `sharedFileSystemPath` on `local-path-provisioner` (avoiding Linux user-namespace kernel NFS mount restrictions in rootless Podman).
+
+Example RWX PVC (works identically on both `kind` and CRC):
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-data
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: rwx-storage
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+---
+
+## Upgrading or Pinning Kubernetes & OpenShift Versions
+
+Neither `kind` nor CRC performs in-place cluster upgrades — pass `--recreate` to replace the cluster with your target version, then refresh your local kubeconfig.
+
+### Switch Kubernetes Version (`kind`)
+
+Find available `kindest/node` image tags on the [kind Releases page](https://github.com/kubernetes-sigs/kind/releases), then run:
+
+```bash
+# Recreate kind with a specific Kubernetes version (and optionally upgrade kind CLI)
+./scripts/setup-clusters.sh --target kind --kind-image kindest/node:v1.32.2 --kind-version latest --recreate
+
+# Refresh local kubeconfig with new cluster certs
+./scripts/get-kubeconfig.sh --target kind --merge
+```
+
+*(You can also set `KIND_NODE_IMAGE` and `KIND_VERSION` permanently in `config.env`.)*
+
+### Switch OpenShift Version (`crc` / OpenShift Local)
+
+Each CRC release bundles a specific OpenShift version (browse versions at `https://mirror.openshift.com/pub/openshift-v4/clients/crc/`):
+
+```bash
+# Upgrade to the latest CRC + OpenShift release (use --prune-cache to delete old ~5 GB bundles)
+./scripts/setup-clusters.sh --target crc --crc-version latest --recreate --prune-cache
+
+# Or pin a specific CRC release
+./scripts/setup-clusters.sh --target crc --crc-version 2.48.0 --recreate
+
+# Refresh local kubeconfig with new cluster certs
+./scripts/get-kubeconfig.sh --target crc --merge
+```
+
+*(You can also set `CRC_VERSION` in `config.env`.)*
+
+---
+
 ## Accessing the OpenShift Web Console
 
-With `./scripts/tunnel.sh --socks-port 1080` running:
+With `./scripts/tunnel.sh` running (SOCKS5 proxy is enabled by default on `127.0.0.1:1080`):
 
-1. Configure your browser (or a dedicated Chrome/Edge profile) to use SOCKS5 proxy `127.0.0.1:1080` with DNS proxying enabled (`--proxy-server="socks5://127.0.0.1:1080"` or Firefox **Proxy DNS when using SOCKS v5**).
-2. Open: `https://console-openshift-console.apps-crc.testing`
+1. **Launch an isolated browser window** (won't affect your normal browser tabs or proxy settings):
+
+   **Microsoft Edge (Git Bash on Windows):**
+   ```bash
+   "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" \
+     --proxy-server="socks5://127.0.0.1:1080" \
+     --user-data-dir="$(cygpath -w "$TEMP/crc-edge")" \
+     "https://console-openshift-console.apps-crc.testing"
+   ```
+
+   **Google Chrome (Git Bash on Windows):**
+   ```bash
+   "/c/Program Files/Google/Chrome/Application/chrome.exe" \
+     --proxy-server="socks5://127.0.0.1:1080" \
+     --user-data-dir="$(cygpath -w "$TEMP/crc-chrome")" \
+     "https://console-openshift-console.apps-crc.testing"
+   ```
+
+   *(Alternatively, configure Firefox with SOCKS v5 `127.0.0.1:1080` + **Proxy DNS when using SOCKS v5**, or use a proxy extension like FoxyProxy/ZeroOmega routing `*.crc.testing` and `*.apps-crc.testing` to `127.0.0.1:1080`.)*
+
+2. Accept the self-signed certificate warning (for both the console and OAuth login redirect) and log in.
 3. Retrieve credentials anytime from the VM:
    ```bash
    ssh azureuser@<VM_IP> "crc console --credentials"

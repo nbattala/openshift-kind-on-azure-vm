@@ -1,6 +1,8 @@
 # kind cluster configuration designed to coexist cleanly with CRC (OpenShift Local)
 # CRC uses 127.0.0.1:6443 (API), 80, and 443.
 # kind binds to 127.0.0.1:6444 (API) and optional ingress ports 8081/8444.
+# Both nodes mount the same host directory at /var/shared-rwx-storage to provide
+# genuine multi-node ReadWriteMany (RWX) storage under rootless Podman.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
@@ -8,6 +10,9 @@ networking:
   apiServerPort: 6444
 nodes:
   - role: control-plane
+    extraMounts:
+      - hostPath: __KIND_SHARED_STORAGE__
+        containerPath: /var/shared-rwx-storage
     extraPortMappings:
       - containerPort: 80
         hostPort: 8081
@@ -18,3 +23,6 @@ nodes:
         listenAddress: "127.0.0.1"
         protocol: TCP
   - role: worker
+    extraMounts:
+      - hostPath: __KIND_SHARED_STORAGE__
+        containerPath: /var/shared-rwx-storage
