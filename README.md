@@ -11,10 +11,10 @@ Provision an Azure **`Standard_D8s_v7`** Linux VM (8 vCPUs, 32 GiB RAM, Intel Xe
 │     Your Workstation            │ ───────────────────────────────────────────────► │  Azure VM: Standard_D8s_v7 (Ubuntu 24.04)    │
 │                                 │                                                  │  NVMe OS Disk (256 GiB) | Standard Security  │
 │  kubectl / oc                   │  127.0.0.1:6444  ──► VM 127.0.0.1:6444           │  ├── Rootless Podman (cgroups v2 delegated)  │
-│  ~/.kube/azure-kind.kubeconfig  │                                                  │  │    └── kind cluster (API :6444)           │
+│  ~/.kube/azure-kind.kubeconfig  │  127.0.0.1:8081/8444 ──► kind Ingress :80/:443   │  │    └── kind cluster (API :6444)           │
 │  ~/.kube/azure-crc.kubeconfig   │  127.0.0.1:6443  ──► VM 127.0.0.1:6443           │  └── KVM / libvirt (/dev/kvm nested virt)    │
 │                                 │  127.0.0.1:18443 ──► VM 127.0.0.1:443            │       └── CRC OpenShift (user-mode net)    │
-│  Browser (optional SOCKS5)      │  127.0.0.1:18080 ──► VM 127.0.0.1:80             │            API :6443 | Ingress :80/:443    │
+│  Browser (SOCKS5 :1080)         │  127.0.0.1:18080 ──► VM 127.0.0.1:80             │            API :6443 | Ingress :80/:443    │
 └─────────────────────────────────┘                                                  └──────────────────────────────────────────────┘
 ```
 
@@ -148,13 +148,15 @@ Gracefully stops CRC (if running) and runs `az vm deallocate` so Azure stops bil
 
 ### Start the VM
 
-Starts the VM and waits for SSH. If your workstation IP changed (e.g. home/office/travel), pass `--update-ssh-ip` to refresh the NSG rule automatically. You can also auto-restart `kind` and/or `crc` on boot:
+Refreshes the NSG SSH rule with your current public IP (only updates Azure if your IP changed), starts the VM, waits for SSH, and automatically starts both **`kind`** and **CRC (OpenShift Local)**:
 
 ```bash
+# Refresh SSH IP (if changed) + start VM + start kind + start CRC
 ./scripts/start-vm.sh
 
-# Refresh your IP in NSG and start kind + CRC right after VM boot:
-./scripts/start-vm.sh --update-ssh-ip --start-kind --start-crc
+# Optional: skip individual steps
+./scripts/start-vm.sh --skip-crc
+./scripts/start-vm.sh --skip-kind --skip-ssh-ip
 ```
 
 ### Check VM & Cluster Status
@@ -258,6 +260,69 @@ With `./scripts/tunnel.sh` running (SOCKS5 proxy is enabled by default on `127.0
 
 ---
 
+## Accessing Apps with `curl` (CRC & kind)
+
+With `./scripts/tunnel.sh` running in another terminal, you can call apps running on either cluster directly from your workstation:
+
+### Apps on OpenShift (CRC)
+
+**Option 1 — Via the SOCKS5 proxy (easiest; resolves `*.apps-crc.testing` automatically):**
+```bash
+# HTTPS OpenShift Route (-k skips CRC's self-signed certificate)
+curl -k --socks5-hostname 127.0.0.1:1080 \
+  https://<route-host>.apps-crc.testing/path
+
+# HTTP OpenShift Route (non-TLS route)
+curl --socks5-hostname 127.0.0.1:1080 \
+  http://<route-host>.apps-crc.testing/path
+
+# POST JSON to an HTTPS Route
+curl -k --socks5-hostname 127.0.0.1:1080 \
+  -X POST -H "Content-Type: application/json" \
+  -d '{"key":"value"}' \
+  https://<route-host>.apps-crc.testing/api/endpoint
+```
+
+**Option 2 — Via forwarded local ports (`18443` / `18080`, no SOCKS5 needed):**
+```bash
+# HTTPS Route (--resolve preserves TLS SNI required by the OpenShift Router)
+curl -k --resolve <route-host>.apps-crc.testing:18443:127.0.0.1 \
+  https://<route-host>.apps-crc.testing:18443/path
+
+# HTTP Route
+curl -H "Host: <route-host>.apps-crc.testing" \
+  http://127.0.0.1:18080/path
+```
+
+### Apps on `kind`
+
+`tunnel.sh` forwards `kind` Ingress ports directly to `127.0.0.1:8081` (HTTP `:80`) and `127.0.0.1:8444` (HTTPS `:443`) — no proxy needed:
+
+```bash
+# HTTP Ingress (by Host header or nip.io wildcard DNS)
+curl -H "Host: myapp.local" http://127.0.0.1:8081/path
+curl http://myapp.127.0.0.1.nip.io:8081/path
+
+# HTTPS Ingress (--resolve preserves TLS SNI)
+curl -k --resolve myapp.local:8444:127.0.0.1 \
+  https://myapp.local:8444/path
+curl -k https://myapp.127.0.0.1.nip.io:8444/path
+```
+
+### Any Service on `kind` or CRC (No Ingress/Route Needed)
+
+Use `kubectl port-forward` in one terminal and `curl` localhost in another:
+
+```bash
+# Forward service port 80 -> local 9000 (swap kubeconfig for azure-crc.kubeconfig on CRC)
+kubectl --kubeconfig ~/.kube/azure-kind.kubeconfig -n <namespace> port-forward svc/<service-name> 9000:80
+
+# Call the forwarded service
+curl http://127.0.0.1:9000/path
+```
+
+---
+
 ## Cleanup (Delete All Azure Resources)
 
 To permanently remove the VM, disk, VNet, NSG, and Public IP:
@@ -276,7 +341,7 @@ az group delete --name <your-resource-group> --yes --no-wait
   az provider register --namespace Microsoft.Compute
   ```
 - **`Standard_D8s_v7` not available or quota exceeded**: Verify regional availability (`az vm list-skus --location <region> --size Standard_D8s_v7 -o table`) and quota (`az vm list-usage --location <region> -o table`). You can also override `VM_SIZE` in `config.env` (for example `Standard_D8s_v6` or `Standard_D8s_v5`).
-- **SSH connection timed out after IP change**: Run `./scripts/start-vm.sh --update-ssh-ip` to update the NSG rule with your current public IP.
+- **SSH connection timed out after IP change**: Run `./scripts/start-vm.sh` — it automatically checks and updates the NSG SSH rule to your current public IP.
 - **Inspect cloud-init bootstrap logs on the VM**:
   ```bash
   ssh azureuser@<VM_IP> "sudo cat /var/log/cluster-tools-install.log"

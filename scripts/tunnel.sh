@@ -8,6 +8,8 @@ source "${SCRIPT_DIR}/common.sh"
 SOCKS_PORT_OVERRIDE=""
 HTTP_PORT_OVERRIDE=""
 HTTPS_PORT_OVERRIDE=""
+KIND_HTTP_PORT_OVERRIDE=""
+KIND_HTTPS_PORT_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,8 +25,16 @@ while [[ $# -gt 0 ]]; do
       HTTPS_PORT_OVERRIDE="$2"
       shift 2
       ;;
+    --kind-http-port)
+      KIND_HTTP_PORT_OVERRIDE="$2"
+      shift 2
+      ;;
+    --kind-https-port)
+      KIND_HTTPS_PORT_OVERRIDE="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--socks-port 1080|0] [--http-port 18080|0] [--https-port 18443|0]"
+      echo "Usage: $0 [--socks-port 1080|0] [--http-port 18080|0] [--https-port 18443|0] [--kind-http-port 8081|0] [--kind-https-port 8444|0]"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -38,6 +48,8 @@ require_cmd ssh
 EFFECTIVE_SOCKS_PORT="${SOCKS_PORT_OVERRIDE:-${SOCKS_PROXY_PORT}}"
 EFFECTIVE_HTTP_PORT="${HTTP_PORT_OVERRIDE:-${CRC_HTTP_LOCAL_PORT}}"
 EFFECTIVE_HTTPS_PORT="${HTTPS_PORT_OVERRIDE:-${CRC_HTTPS_LOCAL_PORT}}"
+EFFECTIVE_KIND_HTTP_PORT="${KIND_HTTP_PORT_OVERRIDE:-${KIND_HTTP_LOCAL_PORT}}"
+EFFECTIVE_KIND_HTTPS_PORT="${KIND_HTTPS_PORT_OVERRIDE:-${KIND_HTTPS_LOCAL_PORT}}"
 
 STATE="$(get_vm_power_state)"
 if [[ "${STATE,,}" != *"running"* ]]; then
@@ -56,6 +68,14 @@ FORWARD_ARGS=(
   -L "127.0.0.1:${CRC_API_PORT}:127.0.0.1:6443"
 )
 
+if [ -n "${EFFECTIVE_KIND_HTTPS_PORT}" ] && [ "${EFFECTIVE_KIND_HTTPS_PORT}" != "0" ]; then
+  FORWARD_ARGS+=(-L "127.0.0.1:${EFFECTIVE_KIND_HTTPS_PORT}:127.0.0.1:8444")
+fi
+
+if [ -n "${EFFECTIVE_KIND_HTTP_PORT}" ] && [ "${EFFECTIVE_KIND_HTTP_PORT}" != "0" ]; then
+  FORWARD_ARGS+=(-L "127.0.0.1:${EFFECTIVE_KIND_HTTP_PORT}:127.0.0.1:8081")
+fi
+
 if [ -n "${EFFECTIVE_HTTPS_PORT}" ] && [ "${EFFECTIVE_HTTPS_PORT}" != "0" ]; then
   FORWARD_ARGS+=(-L "127.0.0.1:${EFFECTIVE_HTTPS_PORT}:127.0.0.1:443")
 fi
@@ -70,6 +90,12 @@ fi
 
 echo "=== Opening SSH Tunnel to ${REMOTE} ==="
 echo "  kind Kubernetes API       : https://127.0.0.1:${KIND_API_PORT}  -> VM 127.0.0.1:${KIND_API_PORT}"
+if [ -n "${EFFECTIVE_KIND_HTTPS_PORT}" ] && [ "${EFFECTIVE_KIND_HTTPS_PORT}" != "0" ]; then
+  echo "  kind Ingress HTTPS/Apps   : https://127.0.0.1:${EFFECTIVE_KIND_HTTPS_PORT}  -> VM 127.0.0.1:8444 (kind :443)"
+fi
+if [ -n "${EFFECTIVE_KIND_HTTP_PORT}" ] && [ "${EFFECTIVE_KIND_HTTP_PORT}" != "0" ]; then
+  echo "  kind Ingress HTTP/Apps    : http://127.0.0.1:${EFFECTIVE_KIND_HTTP_PORT}   -> VM 127.0.0.1:8081 (kind :80)"
+fi
 echo "  CRC OpenShift API         : https://127.0.0.1:${CRC_API_PORT}  -> VM 127.0.0.1:6443"
 if [ -n "${EFFECTIVE_HTTPS_PORT}" ] && [ "${EFFECTIVE_HTTPS_PORT}" != "0" ]; then
   echo "  CRC OpenShift HTTPS/Apps  : https://127.0.0.1:${EFFECTIVE_HTTPS_PORT} -> VM 127.0.0.1:443"

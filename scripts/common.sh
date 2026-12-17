@@ -59,6 +59,8 @@ load_project_config() {
   CRC_API_PORT="6443"
   CRC_HTTPS_LOCAL_PORT="18443"
   CRC_HTTP_LOCAL_PORT="18080"
+  KIND_HTTPS_LOCAL_PORT="8444"
+  KIND_HTTP_LOCAL_PORT="8081"
   SOCKS_PROXY_PORT="1080"
   KUBECONFIG_DIR="~/.kube"
   KIND_KUBECONFIG_NAME="azure-kind.kubeconfig"
@@ -175,7 +177,21 @@ update_nsg_ssh_source_ip() {
     source_cidr="$(get_my_public_ip_cidr)"
   fi
   local nsg_name="${VM_NAME}-nsg"
-  echo "Updating NSG '${nsg_name}' SSH allow rule to ${source_cidr} ..."
+  local current_cidr
+  current_cidr="$(az network nsg rule show \
+    --resource-group "${RESOURCE_GROUP}" \
+    --nsg-name "${nsg_name}" \
+    --name "Allow-SSH-From-Admin-IP" \
+    --query 'sourceAddressPrefix' \
+    --output tsv \
+    --only-show-errors 2>/dev/null | tr -d '[:space:]' || true)"
+
+  if [ "${current_cidr}" = "${source_cidr}" ]; then
+    echo "NSG '${nsg_name}' SSH allow rule already matches ${source_cidr}."
+    return 0
+  fi
+
+  echo "Updating NSG '${nsg_name}' SSH allow rule (${current_cidr:-unset} -> ${source_cidr}) ..."
   az network nsg rule update \
     --resource-group "${RESOURCE_GROUP}" \
     --nsg-name "${nsg_name}" \
